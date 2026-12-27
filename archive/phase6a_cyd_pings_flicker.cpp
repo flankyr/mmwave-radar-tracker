@@ -1,0 +1,606 @@
+// =========================================================================
+// DISPLAY UNIT — Phase 6: radar screen + sonar pings
+// Board: ESP32-2432S028R CYD, USB-C batch (PlatformIO env: cyd_ili9341_slow)
+//
+// Screen (landscape 320x240, USB-C on the right):
+//   * Wide ±60° fan, radar at the bottom-centre, range rings every 1 m (6 m)
+//   * Up to 3 target dots; the closest gets a white ring
+//   * Top-left:     closest target distance, angle, speed
+//   * Top-right:    range and link status
+//   * Bottom-left:  SOUND / MUTED touch button (used by the Phase 6 pings,
+//                   remembered across power cycles)
+//   * Bottom-right: target count
+//
+// Smoothness: the radar sends ~11 updates/s. The screen redraws at ~30 fps
+// and each dot glides toward its newest position (exponential smoothing),
+// so motion looks continuous instead of jumping 11 times a second.
+//
+// Rendering: the fan/rings/labels live in a 4-bit background sprite
+// (38 KB). Each frame, the patch behind every old dot is restored from that
+// sprite and the new dots are drawn on top, so nothing flickers.
+//
+// Display config confirmed in Phase 2: ILI9341 std init, rotation 1,
+// no inversion, no BGR swap. NEVER call tft.readcommand8() on this panel.
+//
+// Sonar pings (Phase 6) — driven by the CLOSEST target:
+//   * Rate:  1 ping/s at 6 m  ->  8 pings/s at 0.5 m and closer (linear)
+//   * Pitch: 600 Hz at 6 m    ->  1500 Hz at 0.5 m and closer
+//   * Visual: a ring expands out of the closest dot on every ping (always on)
+//   * Sound:  a short square-wave beep on GPIO26 -> onboard amp -> SPEAK
+//             socket (only when SOUND is on; needs an 8-ohm speaker plugged
+//             into SPEAK — never wire a speaker straight to a GPIO)
+//   * No targets or no link -> no pings
+//
+// Pass criteria for Phase 6
+//   6. One person: blips repeat about once a second far away and get
+//      faster as they walk in (about 8/s under half a metre)
+//   7. Serial "ping" rate matches; MUTED stops only the sound, not the blips
+//   (with a speaker: beeps rise in pitch as the target closes)
+//
+// Pass criteria for Phase 5
+//   1. Fan, rings and labels drawn cleanly; ~30 fps on serial
+//   2. Walk toward the radar: your dot moves DOWN toward the apex and the
+//      top-left distance falls
+//   3. Standing behind the radar facing the same way it faces, step to YOUR
+//      right: the dot moves RIGHT (if it goes left, set kMirrorX = true)
+//   4. Tap SOUND: it toggles to MUTED (red); still MUTED after a reset
+//   5. Unplug the radar: dots vanish and "NO LINK" appears within 0.5 s
+// =========================================================================
+#include <Arduino.h>
+#include <SPI.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <esp_now.h>
+#include <Preferences.h>
+#include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
+#include <math.h>
+#include <radar_link.h>
+
+// ---- Pins -----------------------------------------------------------------
+static constexpr int TOUCH_CLK = 25, TOUCH_MOSI = 32, TOUCH_MISO = 39, TOUCH_CS = 33, TOUCH_IRQ = 36;
+static constexpr int LED_R = 4, LED_G = 16, LED_B = 17;   // active LOW
+static constexpr int SPEAKER = 26;
+
+// ---- Touch calibration (measured in Phase 2) -------------------------------
+static constexpr int RAW_X_MIN = 312, RAW_X_MAX = 3705;
+static constexpr int RAW_Y_MIN = 571, RAW_Y_MAX = 3649;
+
+// ---- Radar view geometry ----------------------------------------------------
+static constexpr int   W = 320, H = 240;
+static constexpr int   CX = 160, CY = 238;        // fan apex = radar position
+static constexpr int   R_PX = 182;                // fan radius; ±60° just fits 320 px
+static constexpr int   HALF_FOV = 60;             // degrees
+static constexpr bool  kMirrorX = false;          // flip if left/right is reversed
+static int32_t rangeMm = 6000;                    // adjustable later (setRange)
+
+// ---- Timing -------------------------------------------------------------------
+static constexpr uint32_t FRAME_MS   = 33;        // ~30 fps
+static constexpr uint32_t OVERLAY_MS = 200;       // text overlays 5x/s
+static constexpr uint32_t STATS_MS   = 1000;
+static constexpr float    SMOOTH     = 0.35f;     // per-frame glide factor
+static constexpr float    SNAP_MM    = 800.0f;    // jump bigger than this = snap
+
+// ---- Background sprite palette (4-bit, 16 colours) ----------------------------
+enum : uint8_t { P_BLACK = 0, P_FAN, P_GRID, P_RING, P_EDGE, P_LABEL };
+static const uint16_t kPalette[16] = {
+    0x0000,  // P_BLACK
+    0x00E0,  // P_FAN    very dark green
+    0x0280,  // P_GRID   dim green
+    0x03E0,  // P_RING   mid green
+    0x07E0,  // P_EDGE   bright green
+    0x7BEF,  // P_LABEL  grey
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
+// ---- Dots -----------------------------------------------------------------------
+static constexpr uint16_t kDotColor[radarlink::MAX_TARGETS] = { TFT_YELLOW, TFT_CYAN, TFT_MAGENTA };
+static constexpr int DOT_R = 5, HALO_R = 9, ERASE = HALO_R + 1;
+
+struct Dot {
+    bool    active = false;
+    float   x = 0, y = 0;          // displayed position (mm), glides
+    float   tx = 0, ty = 0;        // newest position from the radar (mm)
+    int16_t v = 0;                 // speed cm/s
+    bool    drawn = false;         // something is on screen at (sx, sy)
+    int     sx = 0, sy = 0;
+};
+static Dot dots[radarlink::MAX_TARGETS];
+static int closest = -1;           // index of the closest active dot
+
+// ---- Objects --------------------------------------------------------------------
+TFT_eSPI     tft;
+TFT_eSprite  bg(&tft);
+SPIClass     touchSpi(VSPI);
+XPT2046_Touchscreen ts(TOUCH_CS, TOUCH_IRQ);
+Preferences  prefs;
+
+// ---- ESP-NOW receive (Wi-Fi task) ----------------------------------------------
+static portMUX_TYPE      rxMux = portMUX_INITIALIZER_UNLOCKED;
+static radarlink::Packet rxPkt;
+static volatile bool     rxNew = false;
+static volatile uint32_t rxCount = 0, rxRejects = 0, lastRxMs = 0;
+
+static void onRecv(const uint8_t* mac, const uint8_t* data, int len) {
+    (void)mac;
+    if (len != (int)sizeof(radarlink::Packet) || data[0] != radarlink::PROTOCOL_VERSION) {
+        rxRejects++;
+        return;
+    }
+    portENTER_CRITICAL_ISR(&rxMux);
+    memcpy(&rxPkt, data, sizeof rxPkt);
+    rxNew = true;
+    rxCount++;
+    lastRxMs = millis();
+    portEXIT_CRITICAL_ISR(&rxMux);
+}
+
+// ---- App state -------------------------------------------------------------------
+static bool     muted = false;
+static bool     linkOk = false, linkWasOk = false;
+static bool     haveSeq = false;
+static uint16_t lastSeq = 0;
+static uint32_t lostTotal = 0, pktsPerSec = 0, countAtLast = 0;
+static uint32_t frames = 0, fps = 0, framesAtLast = 0;
+
+// ---- Sonar pings -------------------------------------------------------------
+static constexpr uint8_t  PING_LEDC_CH   = 4;       // LEDC channel for the tone
+static constexpr float    PING_NEAR_M    = 0.5f;    // at/inside this: fastest, highest
+static constexpr float    PING_FAR_M     = 6.0f;    // at/beyond this: slowest, lowest
+static constexpr uint32_t PING_NEAR_MS   = 125;     // 8 pings per second
+static constexpr uint32_t PING_FAR_MS    = 1000;    // 1 ping per second
+static constexpr uint32_t PITCH_NEAR_HZ  = 1500;
+static constexpr uint32_t PITCH_FAR_HZ   = 600;
+static constexpr uint32_t BEEP_MAX_MS    = 40;      // beep length (shorter if pings are fast)
+static constexpr uint32_t BLIP_MS        = 280;     // visual ring lifetime
+static constexpr int      BLIP_R0 = HALO_R + 2, BLIP_R1 = 26;
+static constexpr int      BLIP_ERASE = BLIP_R1 + 2;
+
+static uint32_t lastPingMs = 0, beepOffMs = 0, pingsTotal = 0, pingsAtLast = 0, pingRate = 0;
+static bool     beeping = false;
+static bool     hadTarget = false;
+
+struct Blip {
+    bool     active = false;
+    uint32_t startMs = 0;
+    int      slot = -1;          // which dot it rides on
+    bool     drawn = false;
+    int      cx = 0, cy = 0;     // where it was last drawn (for erasing)
+};
+static Blip blip;
+static uint32_t lastFrameMs = 0, lastOverlayMs = 0, lastStatsMs = 0;
+
+// =========================================================================
+// Geometry helpers
+// =========================================================================
+static void polar(float rPx, float deg, int& x, int& y) {
+    float a = deg * DEG_TO_RAD;
+    x = CX + (int)lroundf(rPx * sinf(a));
+    y = CY - (int)lroundf(rPx * cosf(a));
+}
+
+static void mmToScreen(float xmm, float ymm, int& sx, int& sy) {
+    float s = (float)R_PX / (float)rangeMm;
+    float x = kMirrorX ? -xmm : xmm;
+    sx = constrain(CX + (int)lroundf(x * s), 0, W - 1);
+    sy = constrain(CY - (int)lroundf(ymm * s), 0, H - 1);
+}
+
+// =========================================================================
+// Background (drawn into the 4-bit sprite, pushed to the screen when needed)
+// =========================================================================
+static void drawArc(float rPx, uint8_t color) {
+    int x0, y0, x1, y1;
+    polar(rPx, -HALF_FOV, x0, y0);
+    for (int d = -HALF_FOV + 2; d <= HALF_FOV; d += 2) {
+        polar(rPx, d, x1, y1);
+        bg.drawLine(x0, y0, x1, y1, color);
+        x0 = x1; y0 = y1;
+    }
+}
+
+static void drawBackground() {
+    bg.fillSprite(P_BLACK);
+
+    // Filled sector: a full disc, then mask everything outside ±60°.
+    bg.fillCircle(CX, CY, R_PX, P_FAN);
+    int fx, fy;
+    polar(420, -HALF_FOV, fx, fy);
+    bg.fillTriangle(CX, CY, fx, fy, CX - 420, CY + 20, P_BLACK);   // left of -60°
+    polar(420, HALF_FOV, fx, fy);
+    bg.fillTriangle(CX, CY, fx, fy, CX + 420, CY + 20, P_BLACK);   // right of +60°
+
+    // Bearing lines.
+    for (int d = -30; d <= 30; d += 30) {
+        polar(R_PX, d, fx, fy);
+        bg.drawLine(CX, CY, fx, fy, P_GRID);
+    }
+    polar(R_PX, -HALF_FOV, fx, fy); bg.drawLine(CX, CY, fx, fy, P_EDGE);
+    polar(R_PX,  HALF_FOV, fx, fy); bg.drawLine(CX, CY, fx, fy, P_EDGE);
+
+    // Range rings every 1 m, labelled along the centre line.
+    bg.setTextFont(1);
+    bg.setTextDatum(BL_DATUM);
+    int rings = rangeMm / 1000;
+    for (int k = 1; k <= rings; k++) {
+        float r = (float)R_PX * (k * 1000.0f) / (float)rangeMm;
+        drawArc(r, k == rings ? P_EDGE : P_RING);
+        char lbl[6];
+        snprintf(lbl, sizeof lbl, "%dm", k);
+        bg.setTextColor(P_LABEL);
+        bg.drawString(lbl, CX + 3, CY - (int)r - 1);
+    }
+
+    // Apex marker = the radar.
+    bg.fillTriangle(CX - 5, CY + 1, CX + 5, CY + 1, CX, CY - 6, P_EDGE);
+}
+
+// Change the displayed range later (e.g. from a touch control).
+__attribute__((unused)) static void setRange(int32_t mm) {
+    rangeMm = constrain(mm, 1000, 8000);
+    drawBackground();
+    bg.pushSprite(0, 0);
+    for (auto& d : dots) d.drawn = false;
+    lastOverlayMs = 0;
+}
+
+// =========================================================================
+// Overlays (drawn straight to the screen, outside the fan)
+// =========================================================================
+static constexpr int BTN_X = 4, BTN_Y = 202, BTN_W = 72, BTN_H = 34;
+
+static void drawText(const char* s, int x, int y, uint8_t datum, int font, uint16_t fg, int pad) {
+    tft.setTextDatum(datum);
+    tft.setTextColor(fg, TFT_BLACK);
+    tft.setTextPadding(pad);
+    tft.drawString(s, x, y, font);
+    tft.setTextPadding(0);
+}
+
+static void drawMuteButton() {
+    uint16_t c = muted ? TFT_RED : TFT_GREEN;
+    tft.fillRoundRect(BTN_X, BTN_Y, BTN_W, BTN_H, 6, TFT_BLACK);
+    tft.drawRoundRect(BTN_X, BTN_Y, BTN_W, BTN_H, 6, c);
+    tft.drawRoundRect(BTN_X + 1, BTN_Y + 1, BTN_W - 2, BTN_H - 2, 5, c);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(c, TFT_BLACK);
+    tft.drawString(muted ? "MUTED" : "SOUND", BTN_X + BTN_W / 2, BTN_Y + BTN_H / 2 + 1, 2);
+}
+
+static void drawOverlays() {
+    char a[32], b[40];
+
+    // Top-left: closest target.
+    if (closest >= 0) {
+        const Dot& d = dots[closest];
+        float dist = sqrtf(d.tx * d.tx + d.ty * d.ty) / 1000.0f;
+        float ang  = atan2f(kMirrorX ? -d.tx : d.tx, d.ty) * RAD_TO_DEG;
+        snprintf(a, sizeof a, "%.2f m", dist);
+        const char* mv = d.v < 0 ? "closing" : (d.v > 0 ? "moving away" : "still");
+        snprintf(b, sizeof b, "%+.0f deg  %s %d cm/s", ang, mv, abs(d.v));
+        drawText(a, 4, 2, TL_DATUM, 4, TFT_WHITE, 120);
+        drawText(b, 4, 30, TL_DATUM, 1, TFT_LIGHTGREY, 175);
+    } else {
+        drawText("--.-- m", 4, 2, TL_DATUM, 4, TFT_DARKGREY, 120);
+        drawText(linkOk ? "no moving targets" : "", 4, 30, TL_DATUM, 1, TFT_DARKGREY, 175);
+    }
+
+    // Top-right: range + link.
+    snprintf(a, sizeof a, "range %ld m", (long)(rangeMm / 1000));
+    drawText(a, W - 4, 2, TR_DATUM, 2, TFT_LIGHTGREY, 100);
+    if (linkOk) snprintf(b, sizeof b, "LINK %lu/s", (unsigned long)pktsPerSec);
+    else        snprintf(b, sizeof b, "NO LINK");
+    drawText(b, W - 4, 20, TR_DATUM, 2, linkOk ? TFT_GREEN : TFT_RED, 100);
+
+    // Bottom-right: target count.
+    int n = 0;
+    for (auto& d : dots) n += d.active;
+    snprintf(a, sizeof a, "%d target%s", n, n == 1 ? "" : "s");
+    drawText(a, W - 4, H - 4, BR_DATUM, 2, TFT_LIGHTGREY, 80);
+}
+
+static void showNoLinkBanner() {
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(TFT_RED, (uint16_t)kPalette[P_FAN]);
+    tft.drawString("NO LINK", CX, CY - R_PX / 2, 4);
+}
+
+// =========================================================================
+// Dots
+// =========================================================================
+// Dot i always follows LD2450 tracking slot i (protocol v2), so a person
+// keeps their own dot instead of dots swapping between targets.
+static void applyPacket(const radarlink::Packet& p) {
+    bool seen[radarlink::MAX_TARGETS] = {false, false, false};
+    for (uint8_t i = 0; i < radarlink::MAX_TARGETS; i++) {
+        if (!radarlink::slotValid(p, i)) continue;
+        const auto& t = p.t[i];
+        float dist = sqrtf((float)t.x_mm * t.x_mm + (float)t.y_mm * t.y_mm);
+        if (dist > (float)rangeMm) continue;            // outside the shown range
+        Dot& d = dots[i];
+        float jump = hypotf(t.x_mm - d.tx, t.y_mm - d.ty);
+        if (!d.active || jump > SNAP_MM) { d.x = t.x_mm; d.y = t.y_mm; }   // new / jumped: snap
+        d.tx = t.x_mm; d.ty = t.y_mm; d.v = t.speed_cms;
+        d.active = true;
+        seen[i] = true;
+    }
+    for (uint8_t i = 0; i < radarlink::MAX_TARGETS; i++)
+        if (!seen[i]) dots[i].active = false;
+}
+
+static void updateClosest() {
+    closest = -1;
+    float best = 1e9f;
+    for (int i = 0; i < radarlink::MAX_TARGETS; i++) {
+        if (!dots[i].active) continue;
+        float d2 = dots[i].tx * dots[i].tx + dots[i].ty * dots[i].ty;
+        if (d2 < best) { best = d2; closest = i; }
+    }
+}
+
+// Restore a square of background centred on (cx, cy).
+static void restoreBg(int cx, int cy, int half) {
+    int x0 = max(0, cx - half), y0 = max(0, cy - half);
+    int x1 = min(W - 1, cx + half), y1 = min(H - 1, cy + half);
+    if (x1 >= x0 && y1 >= y0) bg.pushSprite(x0, y0, x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+}
+
+static void renderDots() {
+    uint32_t now = millis();
+
+    // 1) Erase: restore the background behind every old dot and the old blip.
+    for (auto& d : dots) {
+        if (!d.drawn) continue;
+        restoreBg(d.sx, d.sy, ERASE);
+        d.drawn = false;
+    }
+    if (blip.drawn) {
+        restoreBg(blip.cx, blip.cy, BLIP_ERASE);
+        blip.drawn = false;
+    }
+
+    // 2) Glide every dot to its new screen position.
+    for (auto& d : dots) {
+        if (!d.active) continue;
+        d.x += (d.tx - d.x) * SMOOTH;
+        d.y += (d.ty - d.y) * SMOOTH;
+        mmToScreen(d.x, d.y, d.sx, d.sy);
+    }
+
+    // 3) Sonar blip: a ring that grows and fades around the pinged dot.
+    if (blip.active) {
+        uint32_t age = now - blip.startMs;
+        if (age >= BLIP_MS || blip.slot < 0 || !dots[blip.slot].active) {
+            blip.active = false;
+        } else {
+            const Dot& d = dots[blip.slot];
+            int r = BLIP_R0 + (int)((BLIP_R1 - BLIP_R0) * age / BLIP_MS);
+            uint8_t alpha = (uint8_t)(255 - 255 * age / BLIP_MS);       // fade out
+            uint16_t c = tft.alphaBlend(alpha, kDotColor[blip.slot], kPalette[P_FAN]);
+            tft.drawCircle(d.sx, d.sy, r, c);
+            tft.drawCircle(d.sx, d.sy, r - 1, c);
+            blip.cx = d.sx; blip.cy = d.sy;
+            blip.drawn = true;
+        }
+    }
+
+    // 4) Dots on top.
+    for (int i = 0; i < radarlink::MAX_TARGETS; i++) {
+        Dot& d = dots[i];
+        if (!d.active) continue;
+        if (i == closest) tft.drawCircle(d.sx, d.sy, HALO_R, TFT_WHITE);
+        tft.fillCircle(d.sx, d.sy, DOT_R, kDotColor[i]);
+        d.drawn = true;
+    }
+}
+
+// =========================================================================
+// Sonar pings
+// =========================================================================
+static float lerpClamped(float d, float dNear, float dFar, float vNear, float vFar) {
+    float t = (d - dNear) / (dFar - dNear);
+    t = constrain(t, 0.0f, 1.0f);
+    return vNear + (vFar - vNear) * t;
+}
+
+static void beepOn(uint32_t hz) {
+    ledcWriteTone(PING_LEDC_CH, hz);       // 50% square wave at hz
+    beeping = true;
+}
+
+static void beepOff() {
+    ledcWrite(PING_LEDC_CH, 0);            // hold the pin low = silence
+    beeping = false;
+}
+
+static void updatePings(uint32_t now) {
+    // End the current beep on time.
+    if (beeping && (int32_t)(now - beepOffMs) >= 0) beepOff();
+
+    if (closest < 0) {                     // nothing tracked: stay quiet
+        hadTarget = false;
+        if (beeping) beepOff();
+        return;
+    }
+    const Dot& d = dots[closest];
+    float distM = sqrtf(d.tx * d.tx + d.ty * d.ty) / 1000.0f;
+    uint32_t intervalMs = (uint32_t)lerpClamped(distM, PING_NEAR_M, PING_FAR_M, PING_NEAR_MS, PING_FAR_MS);
+
+    // Ping at once when a target first appears, then every intervalMs.
+    // The interval is re-evaluated every loop, so pings speed up smoothly
+    // as the target approaches instead of waiting out a long old interval.
+    if (!hadTarget || now - lastPingMs >= intervalMs) {
+        hadTarget  = true;
+        lastPingMs = now;
+        pingsTotal++;
+
+        blip.active  = true;               // visual ping (always)
+        blip.startMs = now;
+        blip.slot    = closest;
+
+        if (!muted) {                      // audible ping
+            uint32_t hz = (uint32_t)lerpClamped(distM, PING_NEAR_M, PING_FAR_M, PITCH_NEAR_HZ, PITCH_FAR_HZ);
+            uint32_t len = min(BEEP_MAX_MS, intervalMs / 3);
+            beepOn(hz);
+            beepOffMs = now + len;
+        }
+    }
+}
+
+// =========================================================================
+// Touch
+// =========================================================================
+static void handleTouch() {
+    static bool     wasDown = false;
+    static uint32_t lastTapMs = 0;
+    bool down = ts.touched();
+    if (down && !wasDown && millis() - lastTapMs > 250) {
+        TS_Point p = ts.getPoint();
+        int x = constrain(map(p.x, RAW_X_MIN, RAW_X_MAX, 0, W - 1), 0, W - 1);
+        int y = constrain(map(p.y, RAW_Y_MIN, RAW_Y_MAX, 0, H - 1), 0, H - 1);
+        lastTapMs = millis();
+        // Generous hit box around the button (resistive touch is imprecise).
+        if (x < BTN_X + BTN_W + 12 && y > BTN_Y - 12) {
+            muted = !muted;
+            if (muted && beeping) beepOff();
+            prefs.putBool("muted", muted);
+            drawMuteButton();
+            Serial.printf("[cyd] sound %s\n", muted ? "MUTED" : "ON");
+        }
+    }
+    wasDown = down;
+}
+
+// =========================================================================
+// Setup / loop
+// =========================================================================
+static bool setupEspNow() {
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    esp_wifi_set_channel(radarlink::WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    if (esp_now_init() != ESP_OK) return false;
+    esp_now_register_recv_cb(onRecv);
+    return true;
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(300);
+    Serial.println();
+    Serial.println("=== Display unit: Phase 6 (radar screen + sonar pings) ===");
+
+    pinMode(LED_R, OUTPUT); digitalWrite(LED_R, HIGH);
+    pinMode(LED_G, OUTPUT); digitalWrite(LED_G, HIGH);
+    pinMode(LED_B, OUTPUT); digitalWrite(LED_B, HIGH);
+    // Speaker: LEDC PWM on GPIO26 -> onboard amp. Duty 0 = silent.
+    ledcSetup(PING_LEDC_CH, 1000, 8);
+    ledcAttachPin(SPEAKER, PING_LEDC_CH);
+    ledcWrite(PING_LEDC_CH, 0);
+
+    prefs.begin("radar", false);
+    muted = prefs.getBool("muted", false);
+
+    tft.init();
+    tft.setRotation(1);
+    tft.invertDisplay(false);
+    tft.fillScreen(TFT_BLACK);
+
+    bg.setColorDepth(4);
+    if (!bg.createSprite(W, H)) {
+        Serial.println("[cyd] FATAL: could not allocate background sprite");
+        tft.drawString("sprite alloc failed", 10, 10, 2);
+        while (true) delay(1000);
+    }
+    bg.createPalette(kPalette);
+    drawBackground();
+    bg.pushSprite(0, 0);
+
+    touchSpi.begin(TOUCH_CLK, TOUCH_MISO, TOUCH_MOSI, TOUCH_CS);
+    ts.begin(touchSpi);
+    ts.setRotation(1);
+
+    bool ok = setupEspNow();
+    Serial.printf("[cyd] MAC %s  ESP-NOW %s  free heap %u  sound %s\n",
+                  WiFi.macAddress().c_str(), ok ? "ready" : "INIT FAILED",
+                  (unsigned)ESP.getFreeHeap(), muted ? "MUTED" : "ON");
+
+    drawMuteButton();
+    showNoLinkBanner();
+    drawOverlays();
+}
+
+void loop() {
+    uint32_t now = millis();
+
+    // 1) Newest packet from the callback.
+    bool got = false;
+    radarlink::Packet p;
+    portENTER_CRITICAL(&rxMux);
+    if (rxNew) { p = rxPkt; rxNew = false; got = true; }
+    portEXIT_CRITICAL(&rxMux);
+    if (got) {
+        if (haveSeq) {
+            uint16_t gap = (uint16_t)(p.seq - lastSeq - 1);
+            if (gap > 0 && gap < 1000) lostTotal += gap;
+        }
+        lastSeq = p.seq; haveSeq = true;
+        applyPacket(p);
+        updateClosest();
+    }
+
+    // 2) Link state.
+    uint32_t lastRx = lastRxMs;
+    linkOk = rxCount > 0 && (int32_t)(now - lastRx) < (int32_t)radarlink::LINK_TIMEOUT_MS;
+    if (!linkOk) {
+        for (auto& d : dots) d.active = false;
+        closest = -1;
+    }
+    if (linkOk != linkWasOk) {
+        linkWasOk = linkOk;
+        Serial.printf("[cyd] link %s\n", linkOk ? "UP" : "LOST");
+        bg.pushSprite(0, 0);                    // clean slate (removes banner)
+        for (auto& d : dots) d.drawn = false;
+        blip.drawn = false;
+        drawMuteButton();
+        if (!linkOk) showNoLinkBanner();
+        lastOverlayMs = 0;
+    }
+
+    // 3) Touch.
+    handleTouch();
+
+    // 3b) Sonar pings (sound + visual blip), driven by the closest target.
+    updatePings(now);
+
+    // 4) Dots at ~30 fps.
+    if (now - lastFrameMs >= FRAME_MS) {
+        lastFrameMs = now;
+        renderDots();
+        frames++;
+    }
+
+    // 5) Text overlays 5x/s.
+    if (now - lastOverlayMs >= OVERLAY_MS) {
+        lastOverlayMs = now;
+        drawOverlays();
+    }
+
+    // 6) Stats once per second.
+    if (now - lastStatsMs >= STATS_MS) {
+        lastStatsMs = now;
+        pktsPerSec = rxCount - countAtLast;  countAtLast = rxCount;
+        fps = frames - framesAtLast;         framesAtLast = frames;
+        pingRate = pingsTotal - pingsAtLast; pingsAtLast = pingsTotal;
+        Serial.printf("[cyd] link %s pkts/s=%lu lost=%lu fps=%lu pings/s=%lu sound=%s",
+                      linkOk ? "OK" : "LOST", (unsigned long)pktsPerSec,
+                      (unsigned long)lostTotal, (unsigned long)fps,
+                      (unsigned long)pingRate, muted ? "MUTED" : "ON");
+        if (closest >= 0) {
+            const Dot& d = dots[closest];
+            Serial.printf(" closest=%.2fm x=%.0f y=%.0f v=%d",
+                          sqrtf(d.tx * d.tx + d.ty * d.ty) / 1000.0f, d.tx, d.ty, d.v);
+        }
+        Serial.println();
+    }
+    delay(1);
+}

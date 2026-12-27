@@ -1,0 +1,7 @@
+{
+  "name": "RadarLink",
+  "version": "1.0.0",
+  "description": "Shared ESP-NOW packet definition for the two-unit LD2450 radar",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}
