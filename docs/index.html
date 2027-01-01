@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Handheld mmWave radar: live demo</title>
-<meta name="description" content="A two-unit ESP32 radar that tracks people with a 24 GHz sensor. Its real firmware runs on this page.">
+<meta name="description" content="An ESP32 radar with Kalman tracking. Its real firmware runs on this page.">
 <meta property="og:title" content="Handheld mmWave radar: live demo">
-<meta property="og:description" content="A two-unit ESP32 radar that tracks people with a 24 GHz sensor. Its real firmware runs on this page.">
+<meta property="og:description" content="An ESP32 radar with Kalman tracking. Its real firmware runs on this page.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://flankyr.github.io/mmwave-radar-tracker/">
 <meta property="og:image" content="https://flankyr.github.io/mmwave-radar-tracker/img/poster.png">
@@ -20,7 +20,7 @@
 <header class="top">
   <div>
     <h1>Handheld mmWave radar</h1>
-    <p>A sensor unit tracks up to three moving people and sends their positions to a pocket touchscreen. Both units' ESP32 firmware is running on this page, unmodified.</p>
+    <p>A 24 GHz sensor reports noisy points. A Kalman filter on the handheld turns them into people with a position, speed, heading and number. Both units' real firmware is running on this page.</p>
   </div>
   <a class="repo" href="https://github.com/flankyr/mmwave-radar-tracker">Code on GitHub</a>
 </header>
@@ -28,7 +28,7 @@
 <main>
 <section class="bench" id="bench" aria-label="Live demo">
   <figure class="room">
-    <figcaption><strong>The room</strong> <span>Drag a person. Coloured dots are the sensor's readings</span></figcaption>
+    <figcaption><strong>The room</strong> <span>Drag a person. Dots are readings, lines are tracks</span></figcaption>
     <svg id="plan" viewBox="-5600 -6350 11200 7050" role="group" aria-label="Plan of the room with the sensor at the bottom. People can be dragged or moved with the arrow keys."></svg>
   </figure>
   <figure class="handheld">
@@ -39,69 +39,73 @@
     </div>
   </figure>
 
-  <div class="wire">
-    <div class="link">
-      <h2>Sensor to radar node <span>UART, 256,000 baud, 30 bytes</span></h2>
-      <p class="bytes" id="uart" aria-hidden="true"></p>
-    </div>
-    <div class="link">
-      <h2>Radar node to handheld <span>ESP-NOW, 22 bytes</span></h2>
-      <p class="bytes" id="packet" aria-hidden="true"></p>
-    </div>
-    <p class="key"><span class="s0">Slot 1</span><span class="s1">Slot 2</span><span class="s2">Slot 3</span></p>
-  </div>
+  <table class="error">
+    <caption>Error over the last 5 seconds</caption>
+    <thead><tr><td></td><th scope="col">From the readings</th><th scope="col">After the filter</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Position</th><td id="pos-raw">–</td><td id="pos-kf">–</td></tr>
+      <tr><th scope="row">Velocity</th><td id="vel-raw">–</td><td id="vel-kf">–</td></tr>
+    </tbody>
+  </table>
 
   <div class="controls">
-    <div class="group" role="group" aria-label="Break something">
-      <button id="byte" type="button">Lose a UART byte</button>
-      <button id="drop" type="button">Lose a packet</button>
-      <button id="power" type="button" aria-pressed="false">Switch off the sensor unit</button>
-    </div>
-    <div class="group" role="group" aria-label="Demo">
+    <div class="group">
+      <button id="hide" type="button">Hide person 1 for a second</button>
       <button id="sound" type="button" aria-pressed="false">Sound</button>
       <button id="pause" type="button" aria-pressed="false">Pause</button>
     </div>
-    <p id="said" role="status">People who stand still for a few seconds disappear, because the sensor only sees movement.</p>
+    <p id="said" role="status">The sensor only sees movement, so people who stand still for a few seconds disappear.</p>
   </div>
 
-  <details class="serial">
-    <summary>Serial output from both units</summary>
-    <div><pre id="log0" aria-label="Radar node serial output"></pre><pre id="log1" aria-label="Handheld serial output"></pre></div>
+  <details class="under">
+    <summary>See the bytes and break the link</summary>
+    <div class="wire">
+      <div class="link"><h2>Sensor to radar node <span>UART, 256,000 baud, 30 bytes</span></h2><p class="bytes" id="uart" aria-hidden="true"></p></div>
+      <div class="link"><h2>Radar node to handheld <span>ESP-NOW, 22 bytes</span></h2><p class="bytes" id="packet" aria-hidden="true"></p></div>
+      <p class="key"><span class="s0">Slot 1</span><span class="s1">Slot 2</span><span class="s2">Slot 3</span></p>
+      <div class="group">
+        <button id="byte" type="button">Lose a UART byte</button>
+        <button id="drop" type="button">Lose a packet</button>
+        <button id="power" type="button" aria-pressed="false">Switch off the sensor unit</button>
+      </div>
+      <pre id="log0" aria-label="Radar node serial output"></pre><pre id="log1" aria-label="Handheld serial output"></pre>
+    </div>
   </details>
   <p class="note">The firmware, graphics library and packets are real. The people and the sensor are simulated, with 120 mm of random error on each axis, so this page doesn't show how accurate the sensor is.</p>
 </section>
 
 <section class="text">
-  <h2>What was hard</h2>
+  <h2>What the filter does</h2>
   <dl>
-    <div><dt>People kept swapping dots</dt><dd>The first packet listed whoever was visible, packed to the front. When one person left, everyone behind them moved up a place and took the wrong identity. Packets now keep the sensor's own three slots and carry a bitmask of the ones in use.</dd></div>
-    <div><dt>Lost bytes</dt><dd>A missing byte shifts everything after it. The parser hunts for the four-byte header and checks the footer, so it drops the damaged data and picks up again within two frames. Lose one above and watch the count.</dd></div>
-    <div><dt>People walk behind things</dt><dd>A hidden person becomes a ghost that coasts for 2.5 seconds. If someone reappears close enough to it, they get their old number back.</dd></div>
-    <div><dt>Redrawing without flicker</dt><dd>A full screen takes about 31 ms to send, nearly the whole frame. Only the parts that changed are redrawn, over a saved copy of the background.</dd></div>
+    <div><dt>Predict, then correct</dt><dd>Each person has a position and a velocity. With every frame the filter moves them along at their last velocity, then pulls them towards the new reading by an amount that depends on how uncertain each one is.</dd></div>
+    <div><dt>Speed and heading</dt><dd>The sensor only measures speed towards or away from itself. The filter works out full velocity from how positions change, which gives the arrows and the closest-approach warning.</dd></div>
+    <div><dt>Keeping track of who is who</dt><dd>Someone who disappears is carried forward for up to 2.5 seconds. If a new reading appears close enough to the prediction, it is the same person and keeps the same number.</dd></div>
+    <div><dt>Smooth motion</dt><dd>The sensor reports 11 to 12 times a second. The handheld draws 30 frames a second by predicting between readings.</dd></div>
   </dl>
 </section>
 
 <section class="text">
   <h2>Results</h2>
   <div class="scroll"><table>
-    <thead><tr><th>Check</th><th>Result</th><th>Where</th></tr></thead>
+    <thead><tr><th>200 simulated walks</th><th>From the readings</th><th>After the filter</th></tr></thead>
     <tbody>
-      <tr><td>Sensor frames decoded</td><td>11 to 12 a second, none malformed</td><td>Hardware</td></tr>
-      <tr><td>Packets acknowledged</td><td>About 11 a second, none failed</td><td>Hardware</td></tr>
-      <tr><td>Full-screen redraw</td><td>31 ms, from 61 ms at half the bus speed</td><td>Hardware</td></tr>
-      <tr><td>Position error after filtering</td><td>117 mm RMS, from 170 mm</td><td>Simulation, 200 random walks</td></tr>
+      <tr><td>Position error, RMS</td><td>170 mm</td><td>117 mm</td></tr>
+      <tr><td>Velocity error, RMS</td><td>2.76 m/s</td><td>0.53 m/s</td></tr>
+      <tr><td>Same number after a second hidden</td><td>–</td><td>159 of 200</td></tr>
     </tbody>
   </table></div>
+  <p class="after">On the hardware, the radar node decoded 11 to 12 frames a second with none malformed, and every packet was acknowledged.</p>
 </section>
 
 <section class="text">
-  <h2>Where it stands</h2>
-  <p>Both units worked together on the bench in 2026. The jumper wires were too thin and have since snapped, so the hardware is being rewired. The speaker and enclosures were never fitted. Next is a UART receiver and decoder for the sensor's frames in Verilog.</p>
+  <h2>Next: three radars, 360°</h2>
+  <p>Three sensors tracking at once to cover the full circle, read by custom UART receivers on an FPGA.</p>
+  <div class="scroll"><picture><source media="(prefers-color-scheme: dark)" srcset="img/next-dark.svg"><img class="wide" src="img/next-light.svg" alt="Planned design: three LD2450 sensors, each covering 120 degrees, feed three UART receivers and frame decoders on an FPGA, then an ESP32 and the handheld"></picture></div>
 </section>
 </main>
 
 <footer>
-  <p>Built by <a href="https://github.com/flankyr">Usmaan Aslam</a>, Computer Engineering, University of Toronto. This version was developed with AI assistance. Inspired by Stevee87's <a href="https://github.com/Stevee87/Arduino-ESP32-Radarproject">Arduino-ESP32-Radarproject</a>.</p>
+  <p>Built by <a href="https://github.com/flankyr">Usmaan Aslam</a>, Computer Engineering, University of Toronto. This version was developed with AI assistance. The idea came from Stevee87's <a href="https://github.com/Stevee87/Arduino-ESP32-Radarproject">Arduino-ESP32-Radarproject</a>, which plots the sensor's points directly.</p>
   <p>Graphics by <a href="https://github.com/Bodmer/TFT_eSPI">TFT_eSPI</a> (<a href="assets/LICENSE-TFT_eSPI.txt">licences</a>). No cookies or analytics.</p>
 </footer>
 <script src="radar.js"></script>

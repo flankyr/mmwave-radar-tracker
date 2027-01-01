@@ -115,10 +115,11 @@ test("alerts on a head-on approach, not on a wide pass", async () => {
   for (let x = -2000; x < 2000; x += 87) { wide.uart(frame({ x, y: 2500, v: 0 })); wide.step(87); assert.ok(!wide.tracks()[0].alert); }
 });
 
-test("the filter lowers position error on 200 random walks", async () => {
-  const { raw, filtered, better, walks } = await require("../accuracy.js").measure(200);
+test("the filter lowers position and velocity error on 200 random walks", async () => {
+  const { raw, filtered, rawV, filteredV, better, walks } = await require("../accuracy.js").measure(200);
   assert.equal(walks, 200);
   assert.ok(filtered < raw * 0.75, `raw ${raw.toFixed(0)} mm, filtered ${filtered.toFixed(0)} mm`);
+  assert.ok(filteredV < rawV * 0.25, `velocity ${rawV.toFixed(0)} and ${filteredV.toFixed(0)} mm/s`);
   assert.ok(better >= 190, `${better} of 200 walks improved`);
 });
 

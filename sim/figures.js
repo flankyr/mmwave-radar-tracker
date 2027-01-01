@@ -25,6 +25,20 @@ ${box(690, 309, "ESP32 touchscreen", ["Kalman filter and track numbers", "Lock, 
 </svg>`;
 }
 
+function next(c) {
+  const fan = (deg, i) => { const r = 92, a = ((deg - 60) * Math.PI) / 180, b = ((deg + 60) * Math.PI) / 180;
+    return `<path d="M120 118L${(120 + r * Math.sin(a)).toFixed(1)} ${(118 - r * Math.cos(a)).toFixed(1)}A${r} ${r} 0 0 1 ${(120 + r * Math.sin(b)).toFixed(1)} ${(118 - r * Math.cos(b)).toFixed(1)}Z" fill="${c.panel}" stroke="${c.accent}" stroke-width="1.5"/><text x="${(120 + 52 * Math.sin((deg * Math.PI) / 180)).toFixed(1)}" y="${(124 - 52 * Math.cos((deg * Math.PI) / 180)).toFixed(1)}" font-size="17" font-weight="650" text-anchor="middle" fill="${c.ink}">${i}</text>`; };
+  const box = (x, y, w, h, title, sub) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="7" fill="${c.panel}" stroke="${c.line}"/><text x="${x + 14}" y="${y + 25}" font-size="15.5" font-weight="650" fill="${c.ink}">${title}</text>${sub ? `<text x="${x + 14}" y="${y + 46}" font-size="13.5" fill="${c.soft}">${sub}</text>` : ""}`;
+  const arrow = (x0, y, x1) => `<path d="M${x0} ${y}H${x1 - 8}" stroke="${c.accent}" stroke-width="2"/><path d="M${x1 - 1} ${y}l-10-5.5v11z" fill="${c.accent}"/>`;
+  const rows = [0, 1, 2].map((i) => { const y = 42 + i * 60; return `${arrow(250, y + 20, 352)}<text x="298" y="${y + 12}" font-size="13.5" text-anchor="middle" fill="${c.soft}">UART ${i + 1}</text>${box(354, y, 226, 40, "Receiver and decoder")}<path d="M580 ${y + 20}H602" stroke="${c.accent}" stroke-width="2"/>`; }).join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 240" ${FONT}>
+${fan(0, 1)}${fan(120, 2)}${fan(240, 3)}<text x="120" y="232" font-size="13.5" text-anchor="middle" fill="${c.soft}">Three LD2450s, 120° each</text>
+<rect x="338" y="8" width="284" height="206" rx="9" fill="none" stroke="${c.accent}" stroke-width="1.5"/><text x="354" y="30" font-size="15.5" font-weight="650" fill="${c.ink}">FPGA</text><text x="606" y="30" font-size="13.5" text-anchor="end" fill="${c.soft}">Verilog</text>
+${rows}<path d="M602 62V182" stroke="${c.accent}" stroke-width="2"/>${arrow(602, 122, 690)}
+${box(692, 92, 130, 60, "ESP32", "Radio")}${arrow(822, 122, 868)}${box(870, 92, 129, 60, "Handheld", "360° tracking")}
+</svg>`;
+}
+
 async function walk() {
   const sim = await Radar.load(fs.readFileSync(path.join(__dirname, "../docs/radar.wasm")));
   const room = new Radar.Room({ seed: 7 }), p = room.add([[-2600, 5200], [-300, 2000], [2400, 3400], [2600, 3500]], 1100);
@@ -53,4 +67,4 @@ ${grid}
 ${d.raw.map(([x, y]) => `<circle cx="${X(x).toFixed(1)}" cy="${Y(y).toFixed(1)}" r="4" fill="${c.raw}"/>`).join("")}
 </svg>`;
 }
-walk().then((d) => { for (const t in themes) { out(`architecture-${t}.svg`, architecture(themes[t])); out(`walk-${t}.svg`, plot(themes[t], d)); } });
+walk().then((d) => { for (const t in themes) { out(`architecture-${t}.svg`, architecture(themes[t])); out(`next-${t}.svg`, next(themes[t])); out(`walk-${t}.svg`, plot(themes[t], d)); } });
