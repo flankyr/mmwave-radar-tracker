@@ -1,3 +1,5 @@
 .pio/
 .vscode/
 tools/kf_sim/kf_sim
+sim/.cache/
+__pycache__/
