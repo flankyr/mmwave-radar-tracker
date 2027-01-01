@@ -1,116 +1,113 @@
-# Handheld mmWave radar tracker
+# Handheld mmWave radar
 
-**A two-part radar that shows where people are in a room.** A small sensor unit tracks up to three moving people and sends their positions wirelessly to a handheld touchscreen, which draws them on a radar display.
+Two ESP32 units that show where people are in a room. A sensor unit tracks up to three moving people with a 24 GHz radar and sends their positions to a pocket touchscreen. A personal project by [Usmaan Aslam](https://github.com/flankyr), a Computer Engineering student at the University of Toronto.
 
-![System diagram: the 24 GHz sensor feeds an ESP32 radar node, which sends 22-byte packets to a handheld ESP32 touchscreen](docs/img/architecture.png)
+<a href="https://flankyr.github.io/mmwave-radar-tracker/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/demo-dark.webp"><img src="docs/img/demo-light.webp" alt="The live demo: two people walk around a room while the handheld tracks them, locks onto one, raises a proximity alert, then loses and regains the radio link"></picture></a>
 
-> **Status:** both units work and talk to each other. The speaker and enclosures aren't fitted yet, and I'm now reworking the project (see [What's next](#whats-next)).
+**[Open the live demo](https://flankyr.github.io/mmwave-radar-tracker/).** It runs the real firmware of both units in your browser. Drag people around, tap the touchscreen, or lose a byte and watch it recover. The people and the sensor readings are simulated.
 
-## What it does
-
-- **Tracks position, not just presence:** distance, direction and speed for each person
-- **Smooths the signal:** a Kalman filter per person steadies the jumpy sensor readings
-- **Remembers who's who:** each person keeps their number, even if they briefly disappear
-- **Locks on:** tap someone to see their range, bearing and closing speed
-- **Notices a lost link:** the display clears after half a second without data
+**Status:** both units worked together on the bench in 2026. The jumper wires were too thin and have since snapped, so the hardware is being rewired. Next is a Verilog version of the sensor interface.
 
 ## How it works
 
-1. The **HLK-LD2450** sensor reports up to three targets in a 30-byte binary frame, 11 to 12 times a second.
-2. The **radar node** (ESP32) finds the start of each frame, decodes it and throws out bad data.
-3. It sends one 22-byte packet per frame over **ESP-NOW**, a direct ESP32-to-ESP32 link that needs no router.
-4. The **handheld** (ESP32 with a 2.8" touchscreen) filters the positions and draws them.
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/architecture-dark.svg"><img src="docs/img/architecture-light.svg" alt="HLK-LD2450 radar to ESP32 radar node over UART in 30-byte frames, then to the ESP32 touchscreen over ESP-NOW in 22-byte packets"></picture>
 
-Both units share [one packet definition](shared/RadarLink/radar_link.h), so they can't disagree about the format. Each packet carries a version number, and the handheld rejects any version it doesn't recognize.
+ESP-NOW connects the two ESP32s directly, so there is no router and either unit can start first. Both are compiled against [one packet definition](shared/RadarLink/radar_link.h), and the handheld rejects any other version.
 
-## The interesting problem: people kept swapping dots
+## Problems worth reading about
 
-In the first version, the packet listed whoever was visible, packed to the front. When the first person left, everyone else moved up a place, and the display thought they had swapped.
-
-The sensor already keeps each person in their own slot. The fix was to **keep those slots** and send a small bitmask saying which ones are in use. An empty slot now stays empty, and nobody changes identity.
+| Problem | Solution |
+|---|---|
+| People swapped identities when someone left the room | Packets listed whoever was visible, so everyone moved up a place. They now keep the sensor's three slots, with a bitmask of the ones in use. |
+| A lost UART byte shifts every byte after it | The [parser](radar-unit/include/ld2450.h) hunts for the header and checks the footer. It loses at most one or two frames, whichever byte goes missing. |
+| People disappear behind furniture | A hidden person coasts as a ghost for 2.5 seconds, and gets their number back if they reappear nearby. |
+| A full redraw takes 31 ms, nearly a whole frame | Only the areas that changed are redrawn, over a saved copy of the background. |
+| The speaker amplifier was always off | The pin driven as a red LED was the amplifier's enable. The board isn't the one its listing suggests. |
 
 ## Results
 
-Measured on the hardware:
+| Check | Result | Where |
+|---|---|---|
+| Sensor frames decoded | 11 to 12 a second, none malformed | Hardware |
+| Packets acknowledged | about 11 a second, none failed | Hardware |
+| Full-screen redraw | 31 ms, from 61 ms at half the bus speed | Hardware |
+| Position error after the Kalman filter | 117 mm RMS, from 170 mm | Simulation, 200 random walks |
 
-| What | Result |
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/img/walk-dark.svg"><img src="docs/img/walk-light.svg" alt="One simulated walk: scattered sensor readings, the filtered track, and the actual path"></picture>
+
+*One simulated walk. The simulation assumes 120 mm of random error on each axis, which hasn't been checked against the real sensor.*
+
+## The handheld
+
+| | |
 |---|---|
-| Sensor frames | 11–12 per second, 0 malformed |
-| Wireless packets | about 11 per second, all acknowledged |
-| Full-screen redraw | about 31 ms, down from 61 ms after doubling the display's bus speed |
+| <img src="docs/img/screen-tactical.png" alt="Locked onto track 1, showing range, closing speed, bearing and heading"><br>Locked onto one person | <img src="docs/img/screen-zone.png" alt="A zone drawn on the radar, with two people outside it"><br>A zone drawn on the touchscreen |
+| <img src="docs/img/screen-phosphor.png" alt="Green phosphor style, with someone breaching the zone"><br>Phosphor style, zone breached | <img src="docs/img/screen-lost.png" alt="Grayscale style, with a signal lost banner"><br>Grayscale style, link lost |
 
-The filter was checked in **simulation**, using the same code as the firmware on a made-up walk with added noise. It cut the position error from **182 mm to 102 mm** (RMS, skipping the first five readings while the filter settles).
+*Drawn by the firmware in simulation. Zones and the heat map haven't been tested on the hardware yet.*
 
-![Simulated walk: noisy raw readings in orange, the smoother filtered track in green](docs/img/kalman_walk.png)
+## Tests
 
-## Lessons from the bench
+Every change builds both ESP32 projects, then runs the two firmwares together: sensor bytes go in, and the tests check the packets, tracks and pixels that come out. They cover a loss at each of the 30 bytes in a frame, dropped packets, a dead link, people hidden or changing slots, and stale pixels. The stale-pixel test found a real bug in the lock animation.
 
-- **Mount the sensor upright.** Lying flat, its left-right axis measures up and down, so every dot hugs the centre line.
-- **Trust the board, not the listing.** The pin I was driving as a red LED was really the speaker amplifier's enable pin.
-- **Redraw from a background copy.** Buttons drawn straight to the screen were being erased by the moving display.
+```bash
+node --test sim/test/*.test.js   # Node 22, nothing to install
+node sim/accuracy.js             # the 200 random walks
+sim/build.sh                     # rebuild docs/radar.wasm after changing firmware
+```
 
-## What's next
-
-- [ ] Rework the core of the project by hand
-- [ ] Build a UART receiver and the sensor's frame parser in Verilog
-- [ ] Test the Verilog against recorded data from this sensor
-- [ ] Test the zones and heat map on the hardware
-- [ ] Fit the speaker, handheld battery and enclosures
+## Build your own
 
 <details>
-<summary><strong>Hardware and wiring</strong></summary>
+<summary>Parts and wiring</summary>
 
 | Unit | Parts |
 |---|---|
-| Radar node | ESP32-WROOM-32E board, HLK-LD2450, 1100 mAh LiPo, TP4056 charger, MT3608 boost converter, rocker switch |
-| Handheld | ELEGOO 2.8" ESP32 touchscreen (ILI9341 display, XPT2046 touch) |
+| Sensor unit | ESP32-WROOM-32E board, HLK-LD2450, 1100 mAh LiPo, TP4056 charger, MT3608 boost converter, switch |
+| Handheld | ELEGOO 2.8" ESP32 touchscreen (ESP32-32E board, ILI9341 display, XPT2046 touch) |
 
-**Radar node:** LD2450 TX → GPIO16, LD2450 RX → GPIO17, VCC → 5 V, GND → GND.
+LD2450 TX to GPIO16, RX to GPIO17, VCC to 5 V, GND to GND. Mount it upright, facing the room. Lying flat, it measures up and down instead of left and right.
 
-**Handheld:** display on MOSI 13, MISO 12, SCK 14, CS 15, DC 2, backlight 21. Touch on CLK 25, MOSI 32, MISO 39, CS 33, IRQ 36.
-
-Set the MT3608 to 5.0 V with a multimeter **before** connecting a board.
+**Set the MT3608 to 5.0 V with a multimeter before connecting a board.** One of mine arrived set to 11.86 V. Check battery polarity too, because the TP4056 has no reverse protection.
 
 </details>
 
 <details>
-<summary><strong>Build and flash</strong></summary>
+<summary>Flash the firmware</summary>
 
-Each unit is its own PlatformIO project. Set `DISPLAY_MAC` in `shared/RadarLink/radar_link.h` to your handheld's address first.
-
-```bash
-cd radar-unit   && pio run -t upload
-cd cyd-display  && pio run -t upload
-```
-
-To rerun the filter check:
+Each unit is a [PlatformIO](https://platformio.org/) project. First set `DISPLAY_MAC` in `shared/RadarLink/radar_link.h` to your handheld's address, which it prints over serial when it starts.
 
 ```bash
-cd tools/kf_sim
-g++ -O2 -std=c++17 kf_sim.cpp -o kf_sim && ./kf_sim > walk.csv
-python plot_walk.py walk.csv kalman_walk.png
+cd radar-unit  && pio run -t upload
+cd cyd-display && pio run -t upload
 ```
 
 </details>
 
 <details>
-<summary><strong>What's in each folder</strong></summary>
+<summary>Folders</summary>
 
 | Folder | Contents |
 |---|---|
-| `radar-unit/` | Sensor parser and wireless sender |
+| `radar-unit/` | Sensor parser and radio sender |
 | `cyd-display/` | Tracker, display and touch controls |
-| `shared/` | The packet definition both units use |
-| `cyd-probe/` | Test used to identify the display |
-| `archive/` | Earlier versions, one per build phase |
-| `tools/` | Filter simulation and diagram source |
+| `shared/` | The packet definition |
+| `sim/` | Runs both firmwares off the hardware, with tests |
+| `docs/` | The demo page |
+| `cyd-probe/` | Test sketch that identified the display |
+| `archive/` | One sketch per build phase |
 
 </details>
 
-## Who made it
+## Next
 
-Designed, built and tested by [Usmaan Aslam](https://github.com/flankyr), a first-year Computer Engineering student at the University of Toronto.
+- [ ] Rewire both units with thicker wire
+- [ ] Write a UART receiver and frame decoder in Verilog
+- [ ] Test the Verilog against recordings from this sensor
+- [ ] Fit the speaker and enclosures
 
-This version was developed with an AI-assisted workflow. It was inspired by Stevee87's [Arduino-ESP32-Radarproject](https://github.com/Stevee87/Arduino-ESP32-Radarproject).
+## Credits
+
+This version was developed with AI assistance. Inspired by Stevee87's [Arduino-ESP32-Radarproject](https://github.com/Stevee87/Arduino-ESP32-Radarproject). Display graphics by [TFT_eSPI](https://github.com/Bodmer/TFT_eSPI).
 
 [MIT](LICENSE) © 2026 Usmaan Aslam

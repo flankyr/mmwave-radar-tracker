@@ -1002,9 +1002,12 @@ static void primBox(const Prim& p, int& x0, int& y0, int& x1, int& y1) {
         case PR_ARC:
             x0 = CX - (int)(p.r * 0.87f) - 3; x1 = CX + (int)(p.r * 0.87f) + 3;
             y0 = CY - p.r - 3; y1 = CY - (int)(p.r * 0.5f) + 3; break;
-        case PR_LOCKBOX:
-            x0 = min(p.x0 - p.r - 4, p.x1 - 2); x1 = max(p.x0 + p.r + 4, p.x1 + 72);
-            y0 = min(p.y0 - p.r - 4, p.y1 - 2); y1 = max(p.y0 + p.r + 4, p.y1 + 10); break;
+        case PR_LOCKBOX: {
+            // While locking, the square rotates, so its corners reach r * sqrt(2).
+            int m = (p.kind == LB_LOCKING ? (int)ceilf(p.r * 1.4143f) : p.r) + 4;
+            x0 = min(p.x0 - m, p.x1 - 2); x1 = max(p.x0 + m, p.x1 + 72);
+            y0 = min(p.y0 - m, p.y1 - 2); y1 = max(p.y0 + m, p.y1 + 10); break;
+        }
         default: {
             int m = p.r + 6;
             x0 = p.x0 - m; x1 = p.x0 + m; y0 = p.y0 - m; y1 = p.y0 + m;
