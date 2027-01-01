@@ -82,7 +82,7 @@
       return Math.sqrt(-2 * Math.log(1 - this.rand())) * Math.cos(2 * Math.PI * this.rand());
     }
     add(path, speed = 1000) {
-      const p = { x: path[0][0], y: path[0][1], vx: 0, vy: 0, path, leg: 1 % path.length, speed, still: 0, held: false };
+      const p = { x: path[0][0], y: path[0][1], vx: 0, vy: 0, path, leg: 1 % path.length, speed, still: 0, held: false, hiddenUntil: 0 };
       this.people.push(p);
       return p;
     }
@@ -100,7 +100,7 @@
     }
     visible(p) {
       const d = Math.hypot(p.x, p.y);
-      return p.y > 0 && d > 250 && d < 6000 && Math.abs(Math.atan2(p.x, p.y)) < Math.PI / 3 && p.still < STILL_MS;
+      return this.time >= p.hiddenUntil && p.y > 0 && d > 250 && d < 6000 && Math.abs(Math.atan2(p.x, p.y)) < Math.PI / 3 && p.still < STILL_MS;
     }
     // Advances the room. Returns the sensor's next frame when one is due, otherwise null.
     step(ms) {

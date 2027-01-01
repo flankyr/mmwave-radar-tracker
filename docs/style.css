@@ -35,10 +35,13 @@ figcaption span, .link h2 span { margin-left: 6px; color: var(--soft); font-weig
 #plan .person:active { cursor: grabbing; }
 #plan .person .grip { fill: transparent; }
 #plan .person .body { fill: var(--ink); }
-#plan .person text { fill: var(--panel); font-weight: 680; }
+#plan .person text { font-size: 250px; fill: var(--panel); font-weight: 680; }
 #plan .person.unseen .body { fill: var(--soft); opacity: .55; }
 #plan .person:focus-visible .body { stroke: var(--accent); stroke-width: 90; }
-#plan .raw { pointer-events: none; stroke: var(--panel); stroke-width: 24; }
+#plan .readings { pointer-events: none; opacity: .5; }
+#plan .readings .s0 { fill: var(--s0); } #plan .readings .s1 { fill: var(--s1); } #plan .readings .s2 { fill: var(--s2); }
+#plan .tracks { pointer-events: none; fill: none; stroke-width: 62; stroke-linecap: round; stroke-linejoin: round; }
+#plan .tracks .s0 { stroke: var(--s0); } #plan .tracks .s1 { stroke: var(--s1); } #plan .tracks .s2 { stroke: var(--s2); }
 .case { position: relative; padding: 12px 12px 12px; background: #0a0d0f; border-radius: 8px; aspect-ratio: 4 / 3; display: grid; }
 #screen { display: block; width: 100%; height: 100%; image-rendering: pixelated; cursor: pointer; touch-action: none; }
 #led { position: absolute; right: 2px; top: 2px; width: 8px; height: 8px; border-radius: 50%; background: #000; }
@@ -50,16 +53,21 @@ figcaption span, .link h2 span { margin-left: 6px; color: var(--soft); font-weig
 .bytes .gone { text-decoration: line-through; color: var(--ink); }
 .key { grid-column: 1 / -1; display: flex; gap: 18px; font-size: .88rem; font-weight: 560; }
 
-.controls { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px 20px; }
+.controls { display: flex; flex-direction: column; gap: 12px; padding-top: 4px; }
 .group { display: flex; flex-wrap: wrap; gap: 8px; }
 button { font: 540 .94rem/1.2 Archivo, sans-serif; color: var(--ink); background: transparent; border: 1px solid var(--soft); border-radius: 6px; padding: 10px 14px; cursor: pointer; }
 button:hover { border-color: var(--ink); background: var(--floor); }
 button[aria-pressed="true"] { background: var(--ink); color: var(--panel); border-color: var(--ink); }
-#said { flex-basis: 100%; min-height: 1.55em; }
-.serial { grid-column: 1 / -1; }
-.serial summary { cursor: pointer; font-weight: 560; }
-.serial div { display: grid; gap: 12px; margin-top: 10px; }
-.serial pre { height: 11.5em; overflow: auto; padding: 10px 12px; background: var(--floor); border-radius: 6px; font: 400 .78rem/1.5 Plex Mono, monospace; }
+#said { min-height: 3.1em; }
+.under { grid-column: 1 / -1; }
+.under summary { cursor: pointer; font-weight: 560; }
+.under .wire { margin-top: 14px; }
+.under .group { grid-column: 1 / -1; }
+.under pre { height: 11.5em; overflow: auto; padding: 10px 12px; background: var(--floor); border-radius: 6px; font: 400 .74rem/1.5 Plex Mono, monospace; min-width: 0; }
+.error { align-self: start; min-width: 0; font-variant-numeric: tabular-nums; }
+.error caption { text-align: left; font-weight: 640; font-size: .95rem; padding-bottom: 2px; }
+.error th, .error td { padding: 7px 16px 7px 0; }
+.error tbody td { font-size: 1.15rem; } .error tbody td:last-child { font-weight: 680; color: var(--accent); }
 .note { grid-column: 1 / -1; font-size: .9rem; color: var(--soft); max-width: 90ch; }
 
 .text { padding-top: 52px; }
@@ -67,6 +75,8 @@ button[aria-pressed="true"] { background: var(--ink); color: var(--panel); borde
 .text > p { max-width: 70ch; }
 .text dl { display: grid; grid-template-columns: 1fr 1fr; gap: 24px 48px; }
 dt { font-weight: 640; } dd { color: var(--soft); max-width: 58ch; }
+.after { margin-top: 16px; }
+.wide { display: block; width: 100%; min-width: 640px; margin-top: 20px; }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; min-width: 560px; }
 th, td { text-align: left; padding: 10px 20px 10px 0; border-bottom: 1px solid var(--line); }

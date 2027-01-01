@@ -31,11 +31,12 @@
   for (let r = 1000; r < 6000; r += 1000) svg("path", { class: "ring", d: arc(r) }, plan);
   svg("rect", { class: "unit", x: -260, y: 20, width: 520, height: 150, rx: 40 }, plan);
   svg("text", { x: 0, y: 520 }, plan).textContent = "Sensor unit";
+  const readings = svg("g", { class: "readings" }, plan), trackLines = svg("g", { class: "tracks" }, plan);
   const figures = room.people.map((p, i) => {
     const g = svg("g", { class: "person", tabindex: 0, role: "button", "aria-label": `Person ${i + 1}. Drag, or use the arrow keys` }, plan);
     svg("circle", { class: "grip", r: 620 }, g);
-    svg("circle", { class: "body", r: 270 }, g);
-    svg("text", { y: 102 }, g).textContent = i + 1;
+    svg("circle", { class: "body", r: 210 }, g);
+    svg("text", { y: 88 }, g).textContent = i + 1;
     const at = (e) => { const m = plan.getScreenCTM().inverse(); const q = new DOMPoint(e.clientX, e.clientY).matrixTransform(m); return [q.x, -q.y]; };
     g.addEventListener("pointerdown", (e) => { g.setPointerCapture(e.pointerId); p.held = true; p.goal = at(e); e.preventDefault(); });
     g.addEventListener("pointermove", (e) => { if (p.held && p.goal) p.goal = at(e); });
@@ -53,7 +54,6 @@
     g.addEventListener("blur", drop);
     return g;
   });
-  const rawDots = svg("g", { class: "raw" }, plan);      // what the sensor reported, above the people
   // A held person walks towards the pointer, no faster than a run.
   function follow(ms) {
     for (const p of room.people) {
@@ -65,6 +65,52 @@
       p.x += (p.vx * ms) / 1000;
       p.y += (p.vy * ms) / 1000;
     }
+  }
+
+  // ---- Readings, tracks and error ------------------------------------------------
+  const KEEP_MS = 3000, AVERAGE_MS = 5000;
+  const past = [], samples = [];
+  let lastRead = [null, null, null];
+  function record() {
+    const tracks = sim.tracks(), now = room.time;
+    past.push({ now, raw: room.raw.slice(), tracks });
+    while (past[0].now < now - KEEP_MS) past.shift();
+    room.slots.forEach((p, i) => {
+      const r = room.raw[i], t = tracks[i], q = lastRead[i];
+      lastRead[i] = r && { x: r.x, y: r.y, now, p };
+      if (!p || !r || t.state !== "live" || !q || q.p !== p) return;
+      const dt = (now - q.now) / 1000;
+      samples.push({ now, e: [
+        (r.x - p.x) ** 2 + (r.y - p.y) ** 2, (t.x - p.x) ** 2 + (t.y - p.y) ** 2,
+        ((r.x - q.x) / dt - p.vx) ** 2 + ((r.y - q.y) / dt - p.vy) ** 2, (t.vx - p.vx) ** 2 + (t.vy - p.vy) ** 2] });
+    });
+    while (samples.length && samples[0].now < now - AVERAGE_MS) samples.shift();
+  }
+  function drawTracks() {
+    const dots = [], lines = [];
+    for (const f of past) f.raw.forEach((r, i) => { if (r) dots.push(`<circle cx="${r.x | 0}" cy="${-r.y | 0}" r="52" class="s${i}"/>`); });
+    const now = past.length ? past[past.length - 1].tracks : [];
+    now.forEach((t, i) => {
+      if (t.state === "none") return;
+      let d = "", pen = "M";
+      for (const f of past) { const q = f.tracks.find((k) => k.id === t.id && k.state === "live"); if (q) { d += `${pen}${q.x | 0} ${-q.y | 0}`; pen = "L"; } }
+      if (d) lines.push(`<path d="${d}" class="s${i}"/>`);
+      if (t.state === "live" && Math.hypot(t.vx, t.vy) > 200) {
+        const a = (Math.atan2(-t.vy, t.vx) * 180) / Math.PI, x = t.x + t.vx, y = -(t.y + t.vy);
+        lines.push(`<path d="M${t.x | 0} ${-t.y | 0}L${x | 0} ${y | 0}" class="s${i} speed"/><path d="M-170 -110L30 0L-170 110" class="s${i}" transform="translate(${x | 0} ${y | 0}) rotate(${a | 0})"/>`);
+      }
+    });
+    readings.innerHTML = dots.join("");
+    trackLines.innerHTML = lines.join("");
+  }
+  let shownAt = -1e9;
+  function showError() {
+    if (room.time - shownAt < 500) return;
+    shownAt = room.time;
+    const rms = (k) => (samples.length ? Math.sqrt(samples.reduce((a, s) => a + s.e[k], 0) / samples.length) : NaN);
+    const put = (id, v, digits, unit) => { $(id).textContent = isNaN(v) ? "–" : v.toFixed(digits) + unit; };
+    put("pos-raw", rms(0), 0, " mm"); put("pos-kf", rms(1), 0, " mm");
+    put("vel-raw", rms(2) / 1000, 2, " m/s"); put("vel-kf", rms(3) / 1000, 2, " m/s");
   }
 
   // ---- Bytes -----------------------------------------------------------------
@@ -85,7 +131,6 @@
     if (loseByte) { gone = 9; loseByte = false; holdBytes = 14; }
     sim.uart(gone < 0 ? bytes : bytes.filter((_, i) => i !== gone));
     if (gone >= 0 || holdBytes-- <= 0) showBytes($("uart"), bytes, uartSlot, gone);
-    rawDots.replaceChildren(...room.raw.map((r, i) => r && svg("circle", { cx: r.x, cy: -r.y, r: 85, style: `fill:var(--s${i})` })).filter(Boolean));
   }
 
   // ---- Screen, LED, sound ----------------------------------------------------
@@ -121,6 +166,19 @@
   }
 
   // ---- Controls --------------------------------------------------------------
+  $("hide").addEventListener("click", () => {
+    const slot = room.slots.findIndex((p) => p === room.people[0]);
+    const before = slot >= 0 ? sim.tracks()[slot] : null;
+    if (!before || before.state !== "live") { say("The sensor can't see person 1 at the moment."); return; }
+    const name = (id) => "T" + String(id).padStart(2, "0");
+    room.people[0].hiddenUntil = room.time + 1200;
+    say(`Person 1 is hidden. The handheld keeps predicting where ${name(before.id)} should be.`);
+    later(1900, () => {
+      const back = room.slots.indexOf(room.people[0]), t = back >= 0 ? sim.tracks()[back] : null;
+      if (!t || t.state !== "live") say("Person 1 is out of the sensor's view.");
+      else say(t.id === before.id ? `Person 1 is back, and is still ${name(t.id)}.` : `Person 1 came back too far from the prediction, and is now ${name(t.id)}.`);
+    });
+  });
   const press = (el, on) => el.setAttribute("aria-pressed", on);
   const after = [];
   const later = (ms, fn) => after.push({ at: room.time + ms, fn });
@@ -139,7 +197,7 @@
     radarOn = !radarOn;
     sim.radarPower(radarOn);
     press($("power"), !radarOn);
-    if (!radarOn) { rawDots.replaceChildren(); $("uart").textContent = "No data"; $("packet").textContent = "No data"; }
+    if (!radarOn) { $("uart").textContent = "No data"; $("packet").textContent = "No data"; }
     say(radarOn ? "The link is back." : "After 500 ms without a packet, the handheld stops trusting its tracks.");
   });
   $("sound").addEventListener("click", async () => {
@@ -164,10 +222,13 @@
       if (f) onFrame(f);
       if (!touching && touchMs <= 0) sim.touch(false); else touchMs -= 4;
       sim.step(4);
+      if (f) record();
     }
     while (after.length && after[0].at <= room.time) after.shift().fn();
     if (sim.packets() !== packets) { packets = sim.packets(); showBytes($("packet"), sim.packet(), packetSlot); }
     draw();
+    drawTracks();
+    showError();
     logs();
   }
   advance(2600);
