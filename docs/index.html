@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Handheld mmWave radar: live demo</title>
+<meta name="description" content="A two-unit ESP32 radar that tracks people with a 24 GHz sensor. Its real firmware runs on this page.">
+<meta property="og:title" content="Handheld mmWave radar: live demo">
+<meta property="og:description" content="A two-unit ESP32 radar that tracks people with a 24 GHz sensor. Its real firmware runs on this page.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://flankyr.github.io/mmwave-radar-tracker/">
+<meta property="og:image" content="https://flankyr.github.io/mmwave-radar-tracker/img/poster.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://flankyr.github.io/mmwave-radar-tracker/">
+<link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+<link rel="preload" href="assets/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>Handheld mmWave radar</h1>
+    <p>A sensor unit tracks up to three moving people and sends their positions to a pocket touchscreen. Both units' ESP32 firmware is running on this page, unmodified.</p>
+  </div>
+  <a class="repo" href="https://github.com/flankyr/mmwave-radar-tracker">Code on GitHub</a>
+</header>
+
+<main>
+<section class="bench" id="bench" aria-label="Live demo">
+  <figure class="room">
+    <figcaption><strong>The room</strong> <span>Drag a person. Coloured dots are the sensor's readings</span></figcaption>
+    <svg id="plan" viewBox="-5600 -6350 11200 7050" role="group" aria-label="Plan of the room with the sensor at the bottom. People can be dragged or moved with the arrow keys."></svg>
+  </figure>
+  <figure class="handheld">
+    <figcaption><strong>The handheld</strong> <span>Tap the buttons, or a person to lock on</span></figcaption>
+    <div class="case">
+      <canvas id="screen" width="320" height="240" aria-label="Live 320 by 240 touchscreen of the handheld"></canvas>
+      <i id="led" title="Status LED"></i>
+    </div>
+  </figure>
+
+  <div class="wire">
+    <div class="link">
+      <h2>Sensor to radar node <span>UART, 256,000 baud, 30 bytes</span></h2>
+      <p class="bytes" id="uart" aria-hidden="true"></p>
+    </div>
+    <div class="link">
+      <h2>Radar node to handheld <span>ESP-NOW, 22 bytes</span></h2>
+      <p class="bytes" id="packet" aria-hidden="true"></p>
+    </div>
+    <p class="key"><span class="s0">Slot 1</span><span class="s1">Slot 2</span><span class="s2">Slot 3</span></p>
+  </div>
+
+  <div class="controls">
+    <div class="group" role="group" aria-label="Break something">
+      <button id="byte" type="button">Lose a UART byte</button>
+      <button id="drop" type="button">Lose a packet</button>
+      <button id="power" type="button" aria-pressed="false">Switch off the sensor unit</button>
+    </div>
+    <div class="group" role="group" aria-label="Demo">
+      <button id="sound" type="button" aria-pressed="false">Sound</button>
+      <button id="pause" type="button" aria-pressed="false">Pause</button>
+    </div>
+    <p id="said" role="status">People who stand still for a few seconds disappear, because the sensor only sees movement.</p>
+  </div>
+
+  <details class="serial">
+    <summary>Serial output from both units</summary>
+    <div><pre id="log0" aria-label="Radar node serial output"></pre><pre id="log1" aria-label="Handheld serial output"></pre></div>
+  </details>
+  <p class="note">The firmware, graphics library and packets are real. The people and the sensor are simulated, with 120 mm of random error on each axis, so this page doesn't show how accurate the sensor is.</p>
+</section>
+
+<section class="text">
+  <h2>What was hard</h2>
+  <dl>
+    <div><dt>People kept swapping dots</dt><dd>The first packet listed whoever was visible, packed to the front. When one person left, everyone behind them moved up a place and took the wrong identity. Packets now keep the sensor's own three slots and carry a bitmask of the ones in use.</dd></div>
+    <div><dt>Lost bytes</dt><dd>A missing byte shifts everything after it. The parser hunts for the four-byte header and checks the footer, so it drops the damaged data and picks up again within two frames. Lose one above and watch the count.</dd></div>
+    <div><dt>People walk behind things</dt><dd>A hidden person becomes a ghost that coasts for 2.5 seconds. If someone reappears close enough to it, they get their old number back.</dd></div>
+    <div><dt>Redrawing without flicker</dt><dd>A full screen takes about 31 ms to send, nearly the whole frame. Only the parts that changed are redrawn, over a saved copy of the background.</dd></div>
+  </dl>
+</section>
+
+<section class="text">
+  <h2>Results</h2>
+  <div class="scroll"><table>
+    <thead><tr><th>Check</th><th>Result</th><th>Where</th></tr></thead>
+    <tbody>
+      <tr><td>Sensor frames decoded</td><td>11 to 12 a second, none malformed</td><td>Hardware</td></tr>
+      <tr><td>Packets acknowledged</td><td>About 11 a second, none failed</td><td>Hardware</td></tr>
+      <tr><td>Full-screen redraw</td><td>31 ms, from 61 ms at half the bus speed</td><td>Hardware</td></tr>
+      <tr><td>Position error after filtering</td><td>117 mm RMS, from 170 mm</td><td>Simulation, 200 random walks</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="text">
+  <h2>Where it stands</h2>
+  <p>Both units worked together on the bench in 2026. The jumper wires were too thin and have since snapped, so the hardware is being rewired. The speaker and enclosures were never fitted. Next is a UART receiver and decoder for the sensor's frames in Verilog.</p>
+</section>
+</main>
+
+<footer>
+  <p>Built by <a href="https://github.com/flankyr">Usmaan Aslam</a>, Computer Engineering, University of Toronto. This version was developed with AI assistance. Inspired by Stevee87's <a href="https://github.com/Stevee87/Arduino-ESP32-Radarproject">Arduino-ESP32-Radarproject</a>.</p>
+  <p>Graphics by <a href="https://github.com/Bodmer/TFT_eSPI">TFT_eSPI</a> (<a href="assets/LICENSE-TFT_eSPI.txt">licences</a>). No cookies or analytics.</p>
+</footer>
+<script src="radar.js"></script>
+<script src="page.js"></script>
+</body>
+</html>
